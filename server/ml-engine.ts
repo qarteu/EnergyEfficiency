@@ -16,20 +16,94 @@ export async function processHistorianFile(workbook: XLSX.WorkBook, storage: ISt
   
   for (const sheetName of workbook.SheetNames) {
     const sheet = workbook.Sheets[sheetName];
-    const data = XLSX.utils.sheet_to_json(sheet);
+    let data: any[] = XLSX.utils.sheet_to_json(sheet);
     const tableMatch = sheetName.match(/\d+/);
     const tableNumber = tableMatch ? parseInt(tableMatch[0]) : 1;
 
+    // If object-mode returned no rows (headers not in first row), try matrix mode detection
+    if (!Array.isArray(data) || data.length === 0) {
+      const matrix: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: null });
+      if (matrix && matrix.length > 0) {
+        // Scan first N rows to detect which columns look like timestamp vs numeric energy
+        const rowsToScan = Math.min(200, matrix.length);
+        const colCount = Math.max(...matrix.slice(0, rowsToScan).map(r => r.length));
+        const dateScores: number[] = Array(colCount).fill(0);
+        const numericScores: number[] = Array(colCount).fill(0);
+
+        for (let r = 0; r < rowsToScan; r++) {
+          const row = matrix[r] || [];
+          for (let c = 0; c < colCount; c++) {
+            const v = row[c];
+            // date-like
+            if (v instanceof Date || (typeof v === 'string' && !isNaN(new Date(v).getTime()))) {
+              dateScores[c] += 1;
+            }
+            // excel serial
+            if (typeof v === 'number' && v > 20000 && v < 60000) {
+              dateScores[c] += 0.5;
+            }
+            // numeric
+            const num = typeof v === 'number' ? v : (typeof v === 'string' ? parseFloat(v) : NaN);
+            if (!isNaN(num)) {
+              numericScores[c] += Math.min(Math.abs(num), 1_000_000) > 0 ? 1 : 0;
+            }
+          }
+        }
+
+        const tsCol = dateScores.indexOf(Math.max(...dateScores));
+        const energyCol = numericScores
+          .map((score, idx) => ({ score, idx }))
+          .filter(x => x.idx !== tsCol)
+          .sort((a, b) => b.score - a.score)[0]?.idx ?? -1;
+
+        if (tsCol >= 0 && energyCol >= 0) {
+          data = matrix
+            .map(row => {
+              const tsVal = row[tsCol];
+              const enVal = row[energyCol];
+              if (tsVal == null || enVal == null) return null;
+              return { __timestamp: tsVal, __energy: enVal };
+            })
+            .filter(Boolean) as any[];
+        }
+      }
+    }
+
     for (const row of data as any[]) {
       try {
-        const timestampValue = 
+        // Try known header names first
+        let timestampValue = 
           row['Timestamp'] || row['Date'] || row['DateTime'] || row['Time'] ||
-          row['timestamp'] || row['date'] || row['datetime'] || row['time'];
+          row['timestamp'] || row['date'] || row['datetime'] || row['time'] ||
+          row['__timestamp'];
 
-        const energyValue = 
+        let energyValue = 
           row['Energy'] || row['Value'] || row['kWh'] || row['Consumption'] || 
           row['Total Electric Usage (C)'] || row['Electric'] || row['Usage'] ||
-          row['energy'] || row['value'] || row['kwh'] || row['consumption'];
+          row['energy'] || row['value'] || row['kwh'] || row['consumption'] ||
+          row['__energy'];
+
+        // Final per-row fallback: scan cells to find first date-like and first numeric value
+        if ((timestampValue === undefined || timestampValue === null) || (energyValue === undefined || energyValue === null)) {
+          const entries = Object.entries(row) as [string, any][];
+          if (timestampValue === undefined || timestampValue === null) {
+            for (const [_, v] of entries) {
+              if (v instanceof Date) { timestampValue = v; break; }
+              if (typeof v === 'string' && !isNaN(new Date(v).getTime())) { timestampValue = v; break; }
+              if (typeof v === 'number' && v > 20000 && v < 60000) {
+                const jsDate = new Date(Math.round((v - 25569) * 86400 * 1000));
+                if (!isNaN(jsDate.getTime())) { timestampValue = jsDate; break; }
+              }
+            }
+          }
+          if (energyValue === undefined || energyValue === null) {
+            for (const [k, v] of entries) {
+              if (v === timestampValue) continue;
+              const num = typeof v === 'number' ? v : (typeof v === 'string' ? parseFloat(v) : NaN);
+              if (!isNaN(num)) { energyValue = num; break; }
+            }
+          }
+        }
 
         if (timestampValue && energyValue !== undefined && energyValue !== null) {
           const timestamp = new Date(timestampValue);
